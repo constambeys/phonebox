@@ -10,13 +10,16 @@ internal static class CodexQuota
 {
     internal static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
-    public static string? Find() => Find(Environment.GetEnvironmentVariable("PATH"), OperatingSystem.IsWindows());
+    public static string? Find() => Find(Environment.GetEnvironmentVariable("PATH"), OperatingSystem.IsWindows(), FindStoreCli);
 
     /// <summary>
     /// On Windows, npm writes a POSIX shell script named `codex` next to `codex.cmd`.
-    /// Accept only `.exe` first and then `.cmd` on Windows so the shell script is never selected.
+    /// Accept only `.exe` first and then `.cmd` on Windows so the shell script is never selected. A `codex.cmd` counts
+    /// only when it is npm's, with `node_modules\@openai\codex` beside it: that is the only kind
+    /// <see cref="StartInfo(string)"/> can start without cmd.exe. A wrapper of the user's own (one that forwards to the
+    /// desktop app's CLI, whose folder changes with every update) is passed over, so the desktop app is found (#709).
     /// </summary>
-    internal static string? Find(string? pathEnv, bool isWindows)
+    internal static string? Find(string? pathEnv, bool isWindows, Func<string?>? findStoreCli = null)
     {
         if (!isWindows) return ToolProcess.Find("codex");
         var dirs = (pathEnv ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
@@ -27,9 +30,30 @@ internal static class CodexQuota
             foreach (var dir in dirs)
             {
                 var candidate = Path.Combine(dir, name);
-                if (File.Exists(candidate)) return candidate;
+                if (File.Exists(candidate) && (name == "codex.exe" || IsNpmShim(dir))) return candidate;
             }
+        return findStoreCli?.Invoke();
+    }
+
+    private static bool IsNpmShim(string dir) => Directory.Exists(Path.Combine(dir, "node_modules", "@openai", "codex"));
+
+    private static string? FindStoreCli()
+    {
+#if WINDOWS
+        const string family = "OpenAI.Codex_2p2nqsd0c76g0";
+        try
+        {
+            return new Windows.Management.Deployment.PackageManager().FindPackagesForUser(string.Empty, family)
+                .Select(p => Path.Combine(p.InstalledLocation.Path, "app", "resources", "codex.exe"))
+                .FirstOrDefault(File.Exists);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or COMException or IOException)
+        {
+            return null;
+        }
+#else
         return null;
+#endif
     }
 
     public static Task<QuotaProvider> ReadAsync(string path, CancellationToken ct) => ReadAsync(StartInfo(path), Timeout, ct);
@@ -105,7 +129,14 @@ internal static class CodexQuota
             {
                 excludeResetCreditDetails = true, supportsLunaReserve = false
             } });
-            return Parse(await Response(2), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            var result = await Response(2, allowInvalidParams: true);
+            if (result.ValueKind == JsonValueKind.Undefined)
+            {
+                // Some CLI versions declare this method without parameters.
+                await Send(new { id = 3, method = "account/rateLimits/read" });
+                result = await Response(3);
+            }
+            return Parse(result, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -131,7 +162,7 @@ internal static class CodexQuota
             await process.StandardInput.FlushAsync(deadline.Token);
         }
 
-        async Task<JsonElement> Response(int id)
+        async Task<JsonElement> Response(int id, bool allowInvalidParams = false)
         {
             while (await process.StandardOutput.ReadLineAsync(deadline.Token) is { } line)
             {
@@ -141,16 +172,23 @@ internal static class CodexQuota
                 using (doc)
                 {
                     var root = doc.RootElement;
-                    // Ignore server-initiated requests/notifications even if they reuse id 1 or 2.
+                    // Ignore server-initiated requests/notifications even if they reuse a request ID.
                     if (Prop(root, "method").ValueKind != JsonValueKind.Undefined) continue;
                     var responseId = Prop(root, "id");
                     if (responseId.ValueKind != JsonValueKind.Number || !responseId.TryGetInt32(out var number) || number != id) continue;
-                    var hasError = Prop(root, "error").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null);
+                    var rpcError = Prop(root, "error");
+                    var hasError = rpcError.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null);
                     JsonElement result = default;
                     var hasResult = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("result", out result);
                     if (!hasError && !hasResult) continue;
                     if (hasError)
+                    {
+                        var code = Prop(rpcError, "code");
+                        if (allowInvalidParams && code.ValueKind == JsonValueKind.Number
+                            && code.TryGetInt32(out var errorCode) && errorCode is -32600 or -32602)
+                            return default;
                         throw new IOException("Codex app-server rejected " + (id == 1 ? "initialize" : "account/rateLimits/read"));
+                    }
                     if (result.ValueKind != JsonValueKind.Object) throw new IOException("Codex app-server returned an invalid result");
                     return result.Clone();
                 }

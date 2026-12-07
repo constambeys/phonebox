@@ -15,10 +15,14 @@ namespace PhoneBox.Agent;
 /// phone's own countdown is a guard rail, not the security check.</param>
 /// <param name="AlwaysPattern">What Allow always would save for the project (OpenCode's proposed pattern), shown on
 /// the card so the user can see what they would allow from then on.</param>
+/// <param name="HighRisk">The agent judged this request a high-risk write (see ClaudeHook.IsHighRisk);
+/// the phone asks for a second tap before allowing such a card.</param>
+/// <param name="Reply">A question that is a reply to a finished Claude Code turn (Reply from the phone): besides the
+/// typed answer it takes "skip" (Done), which ends the turn at once, and the phone does not point to the terminal.</param>
 public sealed record Approval(string Id, string Source, string Session, string Project, string Cwd, string Tool, string Detail,
     string? Description, long CreatedAt, long ExpiresAt, string Kind = "permission",
     ApprovalOption[]? Options = null, bool Custom = false, bool Always = false,
-    long AlwaysNotBefore = 0, string? AlwaysPattern = null);
+    long AlwaysNotBefore = 0, string? AlwaysPattern = null, bool HighRisk = false, bool Reply = false);
 
 /// <summary>One answer an agent question can be answered with.</summary>
 public sealed record ApprovalOption(string Value, string Label, string? Description);
@@ -41,6 +45,11 @@ public sealed class ApprovalStore(PushStore events, ILogger<ApprovalStore> log)
 
     public static bool PhoneConnected => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Interlocked.Read(ref PhoneLastSeen) < 5000;
 
+    /// <summary>How the phone reaches the agent right now: "USB" (adb), "Wi-Fi" (a live stream from the phone in the last
+    /// few seconds, over Wi-Fi or Tailscale), or null when it does not. The settings badge, the tray and the macOS menu bar
+    /// all go by this, so none of them says "waiting for phone" while the panel runs over Wi-Fi (#1161).</summary>
+    public static string? LinkVia(bool usb) => usb ? "USB" : PhoneConnected ? "Wi-Fi" : null;
+
     /// <summary>The requests the phone can still answer; one past its expiry is left out even before it is cleaned up.</summary>
     public IReadOnlyList<Approval> Snapshot()
     {
@@ -48,10 +57,27 @@ public sealed class ApprovalStore(PushStore events, ILogger<ApprovalStore> log)
         return _pending.Values.Select(p => p.Approval).Where(a => a.ExpiresAt > now).OrderBy(a => a.CreatedAt).ToList();
     }
 
+    /// <summary>This agent's clock in epoch milliseconds; the phone's countdown is corrected by
+    /// the offset between this and its own clock, so a drifting phone clock never locks a card
+    /// early (or rings one back after the agent has already moved on).</summary>
+    public long AgentNow() => _clock.GetUtcNow().ToUnixTimeMilliseconds();
+
     /// <summary>Shows the request on the phone and waits for "allow" / "deny"; null = no answer (fall back to the terminal).</summary>
     /// <summary>Notes in the log why a coding agent's prompt was left to its own window instead of the phone.</summary>
     public void Skipped(string source, string reason) =>
         log.LogInformation("{Source} permission prompt left to the computer: {Reason}", source, reason);
+
+    /// <summary>The audit line for a request allowed without a card because the phone allowed it always before
+    /// (WorkBuddy's Allow always): the tool and the workspace's folder name, never what the request would do.</summary>
+    public void AllowedAlways(string source, string tool, string folder) =>
+        log.LogInformation("{Source} permission prompt allowed without a card: {Tool} in {Folder} was allowed always from the phone", source, tool, folder);
+
+    /// <summary>The audit line for a new Allow always: the tool and the workspace's folder name only.</summary>
+    public void NotRemembered(string source, string tool, string folder) =>
+        log.LogInformation("{Source} permission prompt allowed once: Allow always for {Tool} in {Folder} could not be saved", source, tool, folder);
+
+    public void RememberedAlways(string source, string tool, string folder) =>
+        log.LogInformation("{Source} Allow always remembered: {Tool} in {Folder}", source, tool, folder);
 
     public async Task<string?> AskAsync(Approval a, CancellationToken aborted)
     {
@@ -100,8 +126,16 @@ public sealed class ApprovalStore(PushStore events, ILogger<ApprovalStore> log)
         // A permission card takes allow / deny, and "always" only when the card offers it (OpenCode saves the
         // pattern) and not before the countdown. A question card takes an answer: one of the card's choices, or a
         // typed answer when the card allows one. "skip" ("Got it") ends a question the phone cannot answer, without
-        // a decision. Anything else is not this card's answer and is refused.
+        // a decision; on a reply card it is Done, handled first. Anything else is not this card's answer and is refused.
         string? result;
+        if (a.Kind == "question" && a.Reply && decision == "skip")
+        {
+            // Done on a reply card ends the wait with no answer at all, so it can never be mistaken for a reply that
+            // reads "skip"
+            if (!p.Decision.TrySetResult(null)) return false;
+            log.LogInformation("approval {Id}: {Decision} from the phone", id, decision);
+            return true;
+        }
         if (a.Kind == "question")
         {
             var raw = value ?? "";
@@ -134,6 +168,28 @@ public sealed class ApprovalStore(PushStore events, ILogger<ApprovalStore> log)
         if (!p.Decision.TrySetResult(result)) return false;
         log.LogInformation("approval {Id}: {Decision} from the phone", id, decision);
         return true;
+    }
+
+    /// <summary>
+    /// The coding agent went on without the phone (the user answered in its own window), so its cards leave the phone
+    /// now instead of at their expiry. With a tool and detail, only the card for that request; without, every card of
+    /// the session, except the cards titled <paramref name="exceptTool"/>. Returns how many cards were withdrawn.
+    /// </summary>
+    public int Withdraw(string source, string session, string? tool = null, string? detail = null, string? exceptTool = null)
+    {
+        var n = 0;
+        foreach (var p in _pending.Values)
+        {
+            var a = p.Approval;
+            if (a.Source != source || a.Session != session) continue;
+            if (tool is not null && (a.Tool != tool || a.Detail != detail)) continue;
+            if (exceptTool is not null && a.Tool == exceptTool) continue;
+            // AskAsync wakes with no decision, drops the pending entry and tells the phone (approval-done)
+            if (!p.Decision.TrySetResult(null)) continue;
+            n++;
+            log.LogInformation("approval {Id}: answered on the computer, removed from the phone", a.Id);
+        }
+        return n;
     }
 
     public static string NewId() => Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
